@@ -1,0 +1,454 @@
+#!/bin/sh
+# zen-sudo: rule-based root gatekeeper for AI coding agents on Ubuntu. No AI, only fixed rules.
+# https://github.com/astytimestwo/zen-sudo  (MIT)
+#
+#   sudo /usr/local/sbin/zen-sudo <command> [args...]    run ONE plain command as root, if the rules allow it
+#   /usr/local/sbin/zen-sudo --check <command> [args...] say what would happen, run nothing (no sudo needed)
+#   /usr/local/sbin/zen-sudo --list                      show what is allowed
+#
+# A sudoers rule lets one chosen user run exactly this program as root without a password.
+# The command is run directly (no shell), so pipes, redirects and && stay outside, as the normal user.
+# Anything not on the allowed list is refused. Exit: the command's own code; 77 refused; 64 usage.
+# Log: /var/log/zen-sudo.log
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+IFS=$(printf ' \t\nx'); IFS=${IFS%x}      # space, tab, newline
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT NODE_OPTIONS APT_CONFIG
+umask 022
+
+LOG_FILE=/var/log/zen-sudo.log
+BASE_DIR=/etc/zen-sudo
+# For the test suite only: without root there is nothing to protect, so the lists may come from elsewhere.
+if [ "$(id -u)" != 0 ] && [ -n "${ZEN_SUDO_TEST_BASE:-}" ]; then BASE_DIR=$ZEN_SUDO_TEST_BASE; fi
+BASE_UNITS=$BASE_DIR/baseline-units           # systemd units that existed when the gate was installed
+BASE_PACKAGES=$BASE_DIR/baseline-packages     # packages that were installed then
+# Commands the gate can run. They are only ever taken from the system folders in PATH above,
+# never from /usr/local, /home or /opt.
+ALLOWED=" apt apt-get systemctl journalctl dmesg cat head tail wc ls stat du grep blkid fdisk smartctl dmidecode lsusb lspci ss iptables ip6tables nft ufw sshd "
+
+list_rules() {
+	cat <<'EOF'
+zen-sudo: what root commands are allowed (everything else is refused; ask the owner)
+
+  One plain command per call:  sudo /usr/local/sbin/zen-sudo <command> [args...]
+  Test without running:        /usr/local/sbin/zen-sudo --check <command> [args...]
+
+Packages (apt and apt-get mean the same here)
+  apt-get update
+  apt-get install [--no-install-recommends] <names>
+                               exact package names from the configured repositories. Refused if the
+                               package, or anything it would newly pull in, is about access or the
+                               system base (sudo, SSH server, remote desktop, firewall, kernel, ...),
+                               or if anything would have to be removed
+  apt-get remove|purge <names> only packages installed after the gate was set up, and only if nothing
+                               from the base system goes with them
+
+Services
+  systemctl status|is-active|is-enabled|is-failed <unit>          any unit
+  systemctl start|stop|restart|reload|try-restart <unit>          only units added after the gate was set up
+  systemctl enable|disable [--now] <unit>                         same (services, timers, sockets)
+
+Looking at the system (read-only)
+  dmesg [-T] [-l <levels>]
+  journalctl [-u <unit>] [-b] [-k] [-n N] [-p <prio>] [--since X] [--until X] [-o <format>] [-g <text>] [-r]
+  cat head tail wc ls stat du grep (not recursive)     any path except secrets and raw devices
+  blkid [<device>]    fdisk -l [<device>]    smartctl -a|-H|-i|-A|-x <device>
+  dmidecode [-t <type>] [-s <keyword>]    lsusb [-v] [-t]    lspci [-v|-vv|-k|-nn]    ss (no --kill)
+  iptables -S | -L    ip6tables -S | -L    nft list ruleset    ufw status [verbose]    sshd -T
+
+Not needed through the gate (they work without root): ps, ip, lsblk, findmnt, tailscale status,
+apt-cache, dpkg -l, snap list, systemctl --user, and everything in your own home folder.
+
+Never through the gate (owner only): shells and interpreters, editors, reboot or shutdown,
+accounts, groups and passwords, sudo rules, SSH and Tailscale setup, firewall and network changes,
+disks and mounts, kernel modules and sysctl, cron for root, writing or deleting files as root,
+adding software sources (PPAs, .deb files, snap install), a full system upgrade, and downloading as root.
+EOF
+}
+
+MODE=run
+case "$1" in
+	--list|-l|--help|-h) list_rules; exit 0 ;;
+	--check) MODE=check; shift ;;
+esac
+[ $# -ge 1 ] || { echo 'usage: sudo /usr/local/sbin/zen-sudo [--check] <command> [args...]   (--list shows the rules)' >&2; exit 64; }
+if [ "$MODE" = run ] && [ "$(id -u)" != 0 ]; then
+	echo 'Run it as: sudo /usr/local/sbin/zen-sudo <command> [args...]' >&2
+	exit 64
+fi
+[ $# -le 40 ] || { echo "zen-sudo: too many arguments" >&2; exit 64; }
+for _a in "$@"; do
+	[ ${#_a} -le 1000 ] || { echo "zen-sudo: an argument is longer than 1000 characters" >&2; exit 64; }
+	if printf %s "$_a" | LC_ALL=C grep -q '[[:cntrl:]]' || [ "$(printf %s "$_a" | wc -l)" -ne 0 ]; then
+		echo "zen-sudo: control characters and line breaks are not allowed in arguments" >&2
+		exit 64
+	fi
+done
+
+ID="$(date +%s)-$$"
+CWD=$(pwd -P 2>/dev/null) || CWD=/
+CALLER=$(printf %s "${SUDO_USER:-$(id -un 2>/dev/null)}" | LC_ALL=C tr -cd 'A-Za-z0-9_-' | cut -c1-32)
+case "$TERM" in ''|*[!A-Za-z0-9._-]*) TERM_SAFE=dumb ;; *) TERM_SAFE=$TERM ;; esac
+SHOWN="$*"
+
+log() {
+	[ "$(id -u)" = 0 ] || return 0
+	[ -L "$LOG_FILE" ] && return 0
+	(
+		flock 9
+		printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$ID" "$1" >&9
+	) 9>>"$LOG_FILE"
+	if [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+		( flock 9; tail -n 2000 "$LOG_FILE" > "$LOG_FILE.tmp" && cat "$LOG_FILE.tmp" > "$LOG_FILE"; rm -f "$LOG_FILE.tmp" ) 9>>"$LOG_FILE"
+	fi
+}
+deny() {
+	log "REFUSED	mode=$MODE	caller=$CALLER	cwd=$CWD	cmd=$SHOWN	why=$1"
+	echo "zen-sudo: REFUSED: $1" >&2
+	[ "$MODE" = check ] && echo "REFUSED: $1"
+	exit 77
+}
+# Runs a helper with a clean environment (used for the dry runs and lookups the rules need).
+clean() { env -i PATH="$PATH" LC_ALL=C HOME=/nonexistent "$@" </dev/null; }
+
+# ---- helpers ---------------------------------------------------------------------------------
+canon() {   # absolute path with symlinks resolved; the tail may not exist yet. Fails on "..".
+	_p=$1
+	case "$_p" in /*) ;; *) _p="$CWD/$_p" ;; esac
+	while :; do case "$_p" in ?*/) _p=${_p%/} ;; *) break ;; esac; done
+	case "$_p/" in */../*) return 1 ;; esac
+	_suf=
+	while [ ! -e "$_p" ] && [ ! -L "$_p" ]; do
+		_suf="/${_p##*/}$_suf"
+		_p=${_p%/*}
+		[ -n "$_p" ] || { _p=/; break; }
+	done
+	_r=$(readlink -f "$_p" 2>/dev/null) || return 1
+	[ -n "$_r" ] || return 1
+	[ "$_r" = / ] && _r=
+	printf '%s%s\n' "$_r" "$_suf"
+}
+secret_path() {
+	case "$1" in
+		/etc/shadow*|/etc/gshadow*|/etc/security/opasswd*|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*|/etc/doas*|/etc/ssh/ssh_host_*_key) return 0 ;;
+		/etc/ssl/private|/etc/ssl/private/*|/etc/cryptsetup-keys.d|/etc/cryptsetup-keys.d/*|/etc/crypttab|/etc/krb5.keytab) return 0 ;;
+		/etc/NetworkManager/system-connections|/etc/NetworkManager/system-connections/*|/etc/netplan|/etc/netplan/*|/etc/wpa_supplicant|/etc/wpa_supplicant/*) return 0 ;;
+		/root|/root/*|/var/lib/tailscale|/var/lib/tailscale/*|/var/lib/NetworkManager|/var/lib/NetworkManager/*|/var/lib/iwd|/var/lib/iwd/*) return 0 ;;
+		/var/lib/bluetooth|/var/lib/bluetooth/*|/var/lib/fprint|/var/lib/fprint/*|/var/lib/sss|/var/lib/sss/*|/var/lib/private|/var/lib/private/*) return 0 ;;
+		/var/lib/docker|/var/lib/docker/*|/var/lib/containerd|/var/lib/containerd/*|/var/lib/lxd|/var/lib/lxd/*|/var/lib/snapd/cookie|/var/lib/snapd/cookie/*|/var/lib/snapd/state.json) return 0 ;;
+		/var/lib/systemd/random-seed|/var/lib/systemd/credential.secret|/var/lib/systemd/pstore|/var/lib/systemd/pstore/*|/var/lib/systemd/coredump|/var/lib/systemd/coredump/*|/var/crash|/var/crash/*) return 0 ;;
+		/var/spool/cron|/var/spool/cron/*|/var/lib/gdm3|/var/lib/gdm3/*|/var/lib/AccountsService/users/*) return 0 ;;
+		/home/*/.ssh|/home/*/.ssh/*|/home/*/.claude/.credentials*|/home/*/.config/gh|/home/*/.config/gh/*|/home/*/.gnupg|/home/*/.gnupg/*|/home/*/.local/share/keyrings|/home/*/.local/share/keyrings/*) return 0 ;;
+		/proc/kcore|/proc/kmsg|/proc/[0-9]*/*|/proc/self/*|/proc/thread-self/*|/dev|/dev/*|/sys/firmware/efi/efivars|/sys/firmware/efi/efivars/*|/sys/kernel/security|/sys/kernel/security/*) return 0 ;;
+		/swap.img|/swapfile|/boot/efi/EFI/*/grub.cfg) return 0 ;;
+	esac
+	return 1
+}
+in_baseline() {   # $1 file, $2 name
+	[ -r "$1" ] || return 0          # no baseline file: treat everything as base system (safe side)
+	grep -qxF -- "$2" "$1"
+}
+pkg_name_ok() {   # an exact Debian package name: no versions, releases, architectures, files, URLs or "name-" (which removes)
+	case "$1" in ''|*[!a-z0-9+.-]*|[!a-z0-9]*|*-|?) return 1 ;; esac
+	return 0
+}
+# Packages about access or the system base. Naming one is refused; so is an install that would newly pull one in.
+protected_pkg() {
+	case "$1" in
+		zen-sudo|sudo|sudo-*|doas|opendoas|please|super|calife|userv|chiark-really|firejail*|pkexec|polkitd*|policykit*) return 0 ;;
+		ssh|openssh-server*|openssh-sftp-server|task-ssh-server|tinyssh*|lsh-server|dropbear*|walinuxagent|cloud-init*|telnetd*|inetutils-telnetd|inetutils-inetd|openbsd-inetd|xinetd|rsh-server|rsh-redone-server) return 0 ;;
+		xrdp*|xorgxrdp|x2go*|x11vnc|tigervnc-*|tightvncserver|vino|gnome-remote-desktop|krfb|rustdesk*|anydesk*|teamviewer*|tailscale*) return 0 ;;
+		ufw|gufw|firewalld*|nftables|iptables*|network-manager*|wpasupplicant|iwd|netplan*) return 0 ;;
+		linux-image*|linux-modules*|linux-generic*|linux-signed*|dkms|*-dkms|grub*|shim*|initramfs-tools*|dracut*|cryptsetup*|secureboot-db|mokutil) return 0 ;;
+		systemd|systemd-*|init|libc6|libc-bin|libpam*|passwd|login|util-linux|apt|dpkg|base-files|base-passwd|bash|dash|coreutils|apparmor*|snapd) return 0 ;;
+		libvirt-daemon-system*|lxd*|incus*|cron|cron-daemon-common|anacron|at) return 0 ;;
+	esac
+	listed "$BASE_DIR/deny-packages" "$1"
+}
+# True when $2 matches one of the shell patterns in file $1 (one per line, # comments). The owner's extra lists:
+#   deny-packages     packages that must not be installed or removed through the gate
+#   protected-units   units that may only be looked at
+listed() {
+	[ -r "$1" ] || return 1
+	while read -r _g; do
+		case "$_g" in ''|'#'*) continue ;; esac
+		case "$2" in $_g) return 0 ;; esac
+	done < "$1"
+	return 1
+}
+
+# ---- rules, one per command --------------------------------------------------------------------
+FINAL=
+r_apt() {
+	[ $# -ge 1 ] || deny "apt-get needs a subcommand (update, install, remove, purge)"
+	_sub=$1; shift
+	case "$_sub" in
+		update) [ $# -eq 0 ] || deny "use: apt-get update (no options)"; FINAL="update"; return 0 ;;
+		install|remove|purge) ;;
+		upgrade|full-upgrade|dist-upgrade|autoremove|autopurge|do-release-upgrade)
+			deny "apt-get $_sub changes the whole system; that is the owner's job" ;;
+		*) deny "apt-get $_sub isn't allowed (allowed: update, install, remove, purge). Looking things up needs no root: use apt-cache or dpkg -l" ;;
+	esac
+	_names=; _recs=
+	for _a in "$@"; do
+		case "$_a" in
+			-y|--yes|-q|--quiet|-qq) continue ;;
+			--no-install-recommends) [ "$_sub" = install ] || deny "$_a is only for install"; _recs=--no-install-recommends; continue ;;
+			-*) deny "apt-get option $_a isn't allowed (only -y, -q and --no-install-recommends)" ;;
+		esac
+		pkg_name_ok "$_a" || deny "'$_a' isn't a plain package name (no versions, files, paths, URLs or name- forms)"
+		protected_pkg "$_a" && deny "$_a is about access or the system base, or on the owner's deny list; apt-get $_sub on it is the owner's job"
+		if [ "$_sub" = install ]; then
+			clean apt-cache pkgnames 2>/dev/null | grep -qxF -- "$_a" || deny "no package named exactly '$_a' in the configured repositories (find the name with apt-cache search)"
+		else
+			clean dpkg-query -W -f '${db:Status-Status}\n' "$_a" 2>/dev/null | grep -qx installed || deny "$_a isn't installed"
+			in_baseline "$BASE_PACKAGES" "$_a" && deny "$_a is part of the base system; apt-get $_sub is only for packages added later. Ask the owner"
+		fi
+		_names="$_names $_a"
+	done
+	[ -n "$_names" ] || deny "apt-get $_sub needs package names"
+	# Dry run first: what would really be installed or removed, dependencies included.
+	if [ "$_sub" = install ]; then
+		_sim=$(clean apt-get -s -y --no-remove $_recs install $_names 2>&1) || deny "apt can't do this without removing or breaking something: $(printf '%s\n' "$_sim" | grep -v '^NOTE\|^ *$' | tail -n 1)"
+	else
+		_sim=$(clean apt-get -s -y "$_sub" $_names 2>&1) || deny "apt can't do this cleanly: $(printf '%s\n' "$_sim" | grep -v '^NOTE\|^ *$' | tail -n 1)"
+	fi
+	while read -r _k _p _rest; do
+		_p=${_p%%:*}
+		case "$_k" in
+			Inst)
+				[ "$_sub" = install ] || deny "removing these would also install $_p; ask the owner"
+				case "$_rest" in
+					"["*) ;;      # an upgrade of something already installed
+					*) protected_pkg "$_p" && deny "this would also install $_p, which is about access or the system base. Ask the owner" ;;
+				esac ;;
+			Remv|Purg)
+				[ "$_sub" = install ] && deny "this would remove $_p; ask the owner"
+				protected_pkg "$_p" && deny "this would also remove $_p, which is about access or the system base. Ask the owner"
+				in_baseline "$BASE_PACKAGES" "$_p" && deny "this would also remove $_p, which is part of the base system. Ask the owner" ;;
+		esac
+	done <<EOF
+$_sim
+EOF
+	if [ "$_sub" = install ]; then
+		FINAL="-y --no-remove -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $_recs install $_names"
+	else
+		FINAL="-y $_sub $_names"
+	fi
+}
+r_systemctl() {
+	[ $# -ge 1 ] || deny "use: systemctl status|start|stop|restart|reload|enable|disable <unit>"
+	_verb=$1; shift
+	case "$_verb" in
+		status|is-active|is-enabled|is-failed) _kind=read ;;
+		start|stop|restart|reload|try-restart|enable|disable) _kind=change ;;
+		*) deny "systemctl $_verb isn't allowed (allowed: status, is-active, is-enabled, is-failed, start, stop, restart, reload, try-restart, enable, disable)" ;;
+	esac
+	_now=; _unit=; _lines=
+	for _a in "$@"; do
+		case "$_a" in
+			--now) case "$_verb" in enable|disable) _now=--now ;; *) deny "--now is only for enable and disable" ;; esac ;;
+			--no-pager|-q|--quiet|-l|--full) ;;
+			-n?*) [ "$_verb" = status ] || deny "-n is only for status"; _v=${_a#-n}; case "$_v" in *[!0-9]*) deny "bad -n value" ;; esac; _lines="-n$_v" ;;
+			--lines=?*) [ "$_verb" = status ] || deny "--lines is only for status"; _v=${_a#--lines=}; case "$_v" in *[!0-9]*) deny "bad --lines value" ;; esac; _lines="-n$_v" ;;
+			-*) deny "systemctl option $_a isn't allowed" ;;
+			*) [ -z "$_unit" ] || deny "one unit per call"; _unit=$_a ;;
+		esac
+	done
+	[ -n "$_unit" ] || deny "systemctl $_verb needs a unit name"
+	case "$_unit" in *[!A-Za-z0-9:_.@-]*|.*|-*) deny "bad unit name" ;; esac
+	case "$_unit" in
+		*.service|*.timer|*.socket) ;;
+		*.*) deny "only services, timers and sockets (write the full name, e.g. $_unit.service)" ;;
+		*) _unit="$_unit.service" ;;
+	esac
+	if [ "$_kind" = change ]; then
+		_tmpl=$_unit
+		case "$_unit" in *@?*.*) _tmpl="${_unit%%@*}@.${_unit##*.}" ;; esac
+		listed "$BASE_DIR/protected-units" "$_unit" && deny "$_unit is protected by the owner; only status is allowed"
+		in_baseline "$BASE_UNITS" "$_unit" && deny "$_unit is a base system unit; only status is allowed. Ask the owner"
+		in_baseline "$BASE_UNITS" "$_tmpl" && deny "$_unit comes from a base system unit; only status is allowed. Ask the owner"
+		_info=$(clean systemctl show -p LoadState -p FragmentPath -- "$_unit" 2>/dev/null)
+		printf '%s\n' "$_info" | grep -qx 'LoadState=loaded' || deny "no such unit: $_unit"
+		_frag=$(printf '%s\n' "$_info" | sed -n 's/^FragmentPath=//p')
+		case "$_frag" in
+			/usr/lib/systemd/system/?*|/lib/systemd/system/?*|/etc/systemd/system/?*) ;;
+			*) deny "$_unit isn't a unit installed in the system folders" ;;
+		esac
+		case "$_frag" in */../*) deny "bad unit path" ;; esac
+	fi
+	FINAL="$_verb $_now $_lines --no-pager $_unit"
+}
+r_journalctl() {
+	_want=0
+	for _a in "$@"; do
+		if [ $_want -eq 1 ]; then _want=0; continue; fi
+		case "$_a" in
+			-u|--unit|-n|--lines|-p|--priority|-o|--output|-t|--identifier|-g|--grep|-S|--since|-U|--until) _want=1 ;;
+			--unit=?*|--lines=?*|--priority=?*|--output=?*|--identifier=?*|--grep=?*|--since=?*|--until=?*|--boot=?*) ;;
+			-b|--boot|-k|--dmesg|-r|--reverse|-x|--catalog|-e|--pager-end|-q|--quiet|--no-pager|--no-hostname|--utc|-a|--all|--no-full) ;;
+			-n[0-9]*|-b[-0-9]*|-p[0-9a-z]*) case "$_a" in -?*[!0-9a-z.-]*) deny "bad journalctl option $_a" ;; esac ;;
+			-*[!0-9]*|-) deny "journalctl option $_a isn't allowed (reading only: -u -b -k -n -p -o -t -g -r -x --since --until)" ;;
+			-[0-9]*) ;;                                  # a boot offset after -b
+			[A-Z_]*=*) case "${_a%%=*}" in *[!A-Z0-9_]*) deny "bad journal field in $_a" ;; esac ;;
+			*) deny "journalctl: '$_a' isn't allowed (no files or paths; use -u <unit> or FIELD=value)" ;;
+		esac
+	done
+	[ $_want -eq 0 ] || deny "journalctl: an option is missing its value"
+}
+r_dmesg() {
+	_want=0
+	for _a in "$@"; do
+		if [ $_want -eq 1 ]; then
+			_want=0
+			case "$_a" in *[!a-z0-9,+]*) deny "bad dmesg value $_a" ;; esac
+			continue
+		fi
+		case "$_a" in
+			-T|--ctime|-r|--raw|-x|--decode|-k|--kernel) ;;
+			-l|--level|-s|--buffer-size) _want=1 ;;
+			--level=?*) case "${_a#--level=}" in *[!a-z,+]*) deny "bad dmesg level" ;; esac ;;
+			*) deny "dmesg: only -T, -x, -r, -k and -l <levels> are allowed (nothing that clears, follows or pages)" ;;
+		esac
+	done
+	[ $_want -eq 0 ] || deny "dmesg: an option is missing its value"
+}
+r_read() {
+	for _a in "$@"; do
+		case "$_a" in --files0-from*) deny "option $_a isn't allowed" ;; esac
+		if [ "$NAME" = tail ]; then
+			case "$_a" in --follow*|--retry|--pid*) deny "tail $_a isn't allowed (it would never finish)" ;; --*) ;; -*[fF]*) deny "tail -f isn't allowed (it would never finish)" ;; esac
+		fi
+		case "$_a" in -*) continue ;; esac
+		_c=$(canon "$_a") || deny "can't resolve path: $_a"
+		secret_path "$_c" && deny "reading $_c isn't allowed (secrets or raw devices)"
+	done
+}
+r_grep() {
+	_seen=0
+	for _a in "$@"; do
+		case "$_a" in
+			--recursive|--dereference-recursive|--file|--file=*|--directories*|--devices*) deny "grep option $_a isn't allowed" ;;
+			--*) continue ;;
+			-*[rRfdD]*) deny "grep option $_a isn't allowed (no recursive search, no pattern files)" ;;
+			-*) continue ;;
+		esac
+		# every plain argument is checked, the pattern too (grep -ex FILE would otherwise slip through)
+		_c=$(canon "$_a") || { [ $_seen -eq 0 ] && { _seen=1; continue; }; deny "can't resolve path: $_a"; }
+		_seen=1
+		secret_path "$_c" && deny "reading $_c isn't allowed (secrets or raw devices)"
+	done
+}
+dev_ok() { case "$1" in /dev/*[!A-Za-z0-9/_-]*|/dev/*/../*) return 1 ;; /dev/?*) return 0 ;; esac; return 1; }
+r_iptables() {
+	_has=0
+	for _a in "$@"; do
+		case "$_a" in
+			--list|--list-rules) _has=1 ;;
+			--line-numbers|--numeric|--verbose|--exact|-t|--table) ;;
+			-*[!SLnvx]*) deny "$NAME option $_a isn't allowed (only -S and -L)" ;;
+			-*) case "$_a" in *[SL]*) _has=1 ;; esac ;;
+			*[!A-Za-z0-9_-]*) deny "bad $NAME argument" ;;
+		esac
+	done
+	[ $_has -eq 1 ] || deny "only listing rules is allowed: $NAME -S or -L"
+}
+r_flags() {   # $1 = allowed flags (space-separated), $2 = flags that take a value; rest = args. Values must be simple words.
+	_ok=" $1 "; _val=" $2 "; shift 2
+	_want=0
+	for _a in "$@"; do
+		if [ $_want -eq 1 ]; then
+			_want=0
+			case "$_a" in ''|-*|*[!A-Za-z0-9:.,_-]*) deny "bad value for a $NAME option: $_a" ;; esac
+			continue
+		fi
+		case "$_val" in *" $_a "*) _want=1; continue ;; esac
+		case "$_ok" in *" $_a "*) continue ;; esac
+		deny "$NAME: '$_a' isn't allowed (see: zen-sudo --list)"
+	done
+	[ $_want -eq 0 ] || deny "$NAME: an option is missing its value"
+}
+
+explain() {   # a clear reason for commands that are never allowed
+	case "$1" in
+		sh|ash|bash|dash|zsh|fish|busybox|env|su|sudo|sudo-rs|doas|pkexec|run0|systemd-run|xargs|nohup|setsid|timeout|nice|ionice|chroot|unshare|nsenter|flock|watch|script|strace|ltrace|gdb|start-stop-daemon|run-parts|machinectl)
+			echo "$1 can run any program as root, so it isn't allowed. Ask the owner" ;;
+		python*|perl|node|npm|npx|lua*|ruby|php|awk|gawk|mawk|sed|vi|vim|nvim|nano|ed|less|more|man|git|make|cargo|pip*|ssh|scp|sftp|rsync|tar|unzip|find|tee|dd|cp|mv|ln|chmod|chown|mkdir|rm|rmdir|install|truncate|touch)
+			echo "$1 can write or run anything as root, so it isn't allowed. Work in your own home folder (no root needed there), or ask the owner" ;;
+		reboot|poweroff|halt|shutdown|init|telinit|kexec)
+			echo "restarting or shutting down the laptop is the owner's call" ;;
+		adduser|addgroup|deluser|delgroup|useradd|userdel|usermod|groupadd|groupmod|passwd|chpasswd|chsh|chfn|gpasswd|visudo|setcap|chattr|pam-auth-update)
+			echo "accounts, groups, passwords and privileges are the owner's job" ;;
+		nmcli|nmtui|wpa_cli|ifconfig|route|ip|ifup|ifdown|dhclient|rfkill|netplan|resolvectl|hostnamectl|timedatectl|localectl|loginctl|tailscale|iptables-restore|ip6tables-restore)
+			echo "$1 needs no root for looking; changes to the network, firewall or system identity are the owner's job" ;;
+		mount|umount|mkfs*|parted|sfdisk|gdisk|wipefs|losetup|swapon|swapoff|blockdev|e2fsck|fsck*|resize2fs|tune2fs|fstrim|cryptsetup|ntfsfix|efibootmgr|update-grub|grub-install|update-initramfs)
+			echo "disks, mounts and the boot setup are the owner's job" ;;
+		modprobe|insmod|rmmod|sysctl|dkms)
+			echo "kernel modules and kernel settings are the owner's job" ;;
+		dpkg|dpkg-reconfigure|apt-key|add-apt-repository|apt-add-repository|snap|flatpak|update-alternatives|do-release-upgrade|unattended-upgrade)
+			echo "$1 can add software from outside the system's repositories or reshape the system; ask the owner (apt-get install of repository packages is allowed)" ;;
+		docker|podman|lxc|lxd|incus|virsh|ctr|nerdctl)
+			echo "$1 as root is the same as full root access; ask the owner" ;;
+		curl|wget) echo "download as your normal user, not as root" ;;
+		crontab) echo "use your own crontab; root's schedule is the owner's" ;;
+		kill|killall|pkill) echo "stopping root's or system processes is the owner's job" ;;
+		ps|free|uptime|id|lsmod|findmnt|lsblk|df|apt-cache) echo "$1 needs no root; run it directly" ;;
+		*) echo "$1 isn't on the allowed list (see: zen-sudo --list). Ask the owner" ;;
+	esac
+}
+
+# ---- decide ----------------------------------------------------------------------------------
+CMD=$1; shift
+NAME=${CMD##*/}
+case "$CMD" in
+	*/*) case "$CMD" in /usr/sbin/"$NAME"|/usr/bin/"$NAME"|/sbin/"$NAME"|/bin/"$NAME") ;; *) deny "programs outside the system folders can't be run as root" ;; esac ;;
+esac
+case "$NAME" in ''|*[!A-Za-z0-9._+-]*) deny "bad command name" ;; esac
+case "$ALLOWED" in *" $NAME "*) ;; *) deny "$(explain "$NAME")" ;; esac
+[ "$NAME" = apt ] && { NAME=apt-get; CMD=apt-get; }
+BIN=
+case "$CMD" in
+	*/*) [ -x "$CMD" ] && BIN=$CMD ;;
+	*) for _d in /usr/sbin /usr/bin /sbin /bin; do [ -x "$_d/$NAME" ] && { BIN=$_d/$NAME; break; }; done ;;
+esac
+[ -n "$BIN" ] || deny "$NAME isn't installed in the system folders"
+
+case "$NAME" in
+	apt-get)    r_apt "$@"; set -- $FINAL ;;
+	systemctl)  r_systemctl "$@"; set -- $FINAL ;;
+	journalctl) r_journalctl "$@"; set -- --no-pager "$@" ;;
+	dmesg)      r_dmesg "$@" ;;
+	cat|head|tail|wc|ls|stat|du) r_read "$@" ;;
+	grep)       r_grep "$@" ;;
+	blkid)      for _a in "$@"; do dev_ok "$_a" || deny "blkid: only device names are allowed (e.g. /dev/nvme0n1p5)"; done ;;
+	fdisk)      [ "$1" = -l ] || deny "only fdisk -l [<device>] (list partitions) is allowed"
+	            shift; for _a in "$@"; do dev_ok "$_a" || deny "fdisk -l: only device names are allowed"; done; set -- -l "$@" ;;
+	smartctl)   [ $# -eq 2 ] || deny "use: smartctl -a|-H|-i|-A|-x <device>"
+	            case "$1" in -a|-H|-i|-A|-x) ;; *) deny "smartctl: only -a, -H, -i, -A and -x (reading) are allowed" ;; esac
+	            dev_ok "$2" || deny "smartctl: bad device name" ;;
+	dmidecode)  r_flags "-q" "-t -s" "$@" ;;
+	lsusb)      r_flags "-v -t -tv -vt" "-s -d" "$@" ;;
+	lspci)      r_flags "-v -vv -vvv -k -kv -vk -nn -n -nnk -knn -t -tv -mm" "-s -d" "$@" ;;
+	ss)         for _a in "$@"; do case "$_a" in --kill|--diag*|--filter*|--net*|--bpf*) deny "ss option $_a isn't allowed" ;; --*) ;; -*[KDFN]*) deny "ss option $_a isn't allowed" ;; esac; done ;;
+	iptables|ip6tables) r_iptables "$@" ;;
+	nft)        [ "$*" = "list ruleset" ] || [ "$*" = "list tables" ] || deny "only 'nft list ruleset' and 'nft list tables' are allowed" ;;
+	ufw)        [ "$*" = status ] || [ "$*" = "status verbose" ] || [ "$*" = "status numbered" ] || deny "only 'ufw status [verbose|numbered]' is allowed" ;;
+	sshd)       [ $# -eq 1 ] && [ "$1" = -T ] || deny "only sshd -T (show the active config) is allowed" ;;
+	*)          deny "$(explain "$NAME")" ;;
+esac
+
+# ---- allowed ---------------------------------------------------------------------------------
+if [ "$MODE" = check ]; then
+	echo "ALLOWED: $SHOWN"
+	exit 0
+fi
+log "RUN	caller=$CALLER	cwd=$CWD	cmd=$SHOWN"
+cd "$CWD" 2>/dev/null || cd /
+START=$(date +%s)
+env -i PATH="$PATH" HOME=/root USER=root LOGNAME=root TERM="$TERM_SAFE" LC_ALL=C.UTF-8 \
+	DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 APT_LISTCHANGES_FRONTEND=none \
+	SYSTEMD_PAGER=cat PAGER=cat SYSTEMD_COLORS=0 "$BIN" "$@" </dev/null
+RC=$?
+log "DONE	exit=$RC	seconds=$(( $(date +%s) - START ))"
+exit $RC
