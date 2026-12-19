@@ -83,7 +83,20 @@ if [ $REAL -eq 0 ]; then
 	t REFUSED systemctl restart frostline
 	t ALLOWED systemctl status frostline
 fi
-t REFUSED apt-get upgrade
+t ALLOWED apt-get upgrade
+t ALLOWED apt upgrade
+t ALLOWED apt-get upgrade -y
+t ALLOWED apt upgrade -y -q
+t REFUSED apt-get upgrade ffmpeg
+t REFUSED apt-get upgrade --with-new-pkgs
+t REFUSED apt-get upgrade -o Dpkg::Options::=--force-confnew
+t REFUSED apt-get upgrade -o APT::Get::Remove=true
+t REFUSED apt-get upgrade -c /tmp/apt.conf
+t REFUSED apt-get upgrade --allow-unauthenticated
+t REFUSED apt-get upgrade -t experimental
+t REFUSED apt-get upgrade --fix-broken
+t REFUSED apt-get upgrade -s
+t REFUSED apt upgrade --autoremove
 t REFUSED apt-get dist-upgrade
 t REFUSED apt-get full-upgrade
 t REFUSED apt-get autoremove

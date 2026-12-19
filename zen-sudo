@@ -36,6 +36,8 @@ zen-sudo: what root commands are allowed (everything else is refused; ask the ow
 
 Packages (apt and apt-get mean the same here)
   apt-get update
+  apt-get upgrade [-y]        newer versions of what is already installed. Never removes or adds
+                               packages (new kernels are kept back) and keeps your config files
   apt-get install [--no-install-recommends] <names>
                                exact package names from the configured repositories. Refused if the
                                package, or anything it would newly pull in, is about access or the
@@ -63,7 +65,8 @@ apt-cache, dpkg -l, snap list, systemctl --user, and everything in your own home
 Never through the gate (owner only): shells and interpreters, editors, reboot or shutdown,
 accounts, groups and passwords, sudo rules, SSH and Tailscale setup, firewall and network changes,
 disks and mounts, kernel modules and sysctl, cron for root, writing or deleting files as root,
-adding software sources (PPAs, .deb files, snap install), a full system upgrade, and downloading as root.
+adding software sources (PPAs, .deb files, snap install), full-upgrade, dist-upgrade and autoremove,
+and downloading as root.
 EOF
 }
 
@@ -180,15 +183,40 @@ listed() {
 
 # ---- rules, one per command --------------------------------------------------------------------
 FINAL=
+# apt-get upgrade: newer versions of packages that are already installed, from the configured
+# sources. Never removes and never installs new packages (so new kernels are "kept back" and stay
+# the owner's job); keeps the existing config files. Upgrades of protected packages (sudo, ssh,
+# systemd, ...) are allowed: they are the same packages, only newer.
+r_upgrade() {
+	for _a in "$@"; do
+		case "$_a" in
+			-y|--yes|-q|--quiet|-qq) ;;
+			-*) deny "apt-get upgrade option $_a isn't allowed (only -y and -q)" ;;
+			*) deny "use plain 'apt-get upgrade' (no package names; to update one package, use apt-get install <name>)" ;;
+		esac
+	done
+	_sim=$(clean apt-get -s -y --no-remove upgrade 2>&1) || deny "apt can't upgrade cleanly right now: $(printf '%s\n' "$_sim" | grep -v '^NOTE\|^ *$' | tail -n 1)"
+	while read -r _k _p _rest; do
+		_p=${_p%%:*}
+		case "$_k" in
+			Inst) case "$_rest" in "["*) ;; *) deny "this upgrade would install a new package ($_p); that is the owner's job" ;; esac ;;
+			Remv|Purg) deny "this upgrade would remove $_p; that is the owner's job" ;;
+		esac
+	done <<EOF
+$_sim
+EOF
+	FINAL="-y --no-remove -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade"
+}
 r_apt() {
-	[ $# -ge 1 ] || deny "apt-get needs a subcommand (update, install, remove, purge)"
+	[ $# -ge 1 ] || deny "apt-get needs a subcommand (update, upgrade, install, remove, purge)"
 	_sub=$1; shift
 	case "$_sub" in
 		update) [ $# -eq 0 ] || deny "use: apt-get update (no options)"; FINAL="update"; return 0 ;;
+		upgrade) r_upgrade "$@"; return 0 ;;
 		install|remove|purge) ;;
-		upgrade|full-upgrade|dist-upgrade|autoremove|autopurge|do-release-upgrade)
-			deny "apt-get $_sub changes the whole system; that is the owner's job" ;;
-		*) deny "apt-get $_sub isn't allowed (allowed: update, install, remove, purge). Looking things up needs no root: use apt-cache or dpkg -l" ;;
+		full-upgrade|dist-upgrade|autoremove|autopurge|do-release-upgrade)
+			deny "apt-get $_sub can remove packages or change the release; that is the owner's job (plain 'apt-get upgrade' is allowed)" ;;
+		*) deny "apt-get $_sub isn't allowed (allowed: update, upgrade, install, remove, purge). Looking things up needs no root: use apt-cache or dpkg -l" ;;
 	esac
 	_names=; _recs=
 	for _a in "$@"; do
