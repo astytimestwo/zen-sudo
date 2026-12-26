@@ -1,8 +1,13 @@
-# zen-sudo: rule-based root access for AI coding agents on Ubuntu
+# zen-sudo: let AI coding agents use sudo on Ubuntu, within fixed rules
 
 AI coding agents (Claude Code, Codex and the like) run as your normal user and don't know your password. Now and then they need root for something harmless: installing a package from Ubuntu's own sources, restarting a service they set up, reading a system log. zen-sudo lets them do exactly those things by themselves, and nothing else.
 
-There is no AI in the gate, only fixed rules in one shell script. Anything not on the allowed list is refused, and the agent is told to ask the owner.
+```sh
+sudo /usr/local/sbin/zen-sudo apt-get install jq       # allowed: runs
+sudo /usr/local/sbin/zen-sudo systemctl restart ssh    # refused: base system, ask the owner
+```
+
+There is no AI in the gate, only fixed rules in one shell script. Anything not on the allowed list is refused, and the agent is told to ask you. It guards against mistakes by a cooperative agent. It is not a sandbox and won't stop a determined attacker: see [Limits](#limits).
 
 Written for and tested on Ubuntu 26.10. It uses `apt`, `dpkg` and `systemd`, so it should work on other Debian-family systems, but only Ubuntu has been tried.
 
@@ -57,6 +62,16 @@ sudo sh uninstall.sh             # removes the rule and the gate (keeps the log 
 ```
 
 To change the rules, edit `zen-sudo`, run `sh test-cases.sh`, then `sudo sh install.sh` again.
+
+## Questions
+
+**Can't I just give Claude Code my sudo password?** You can, and then it can do anything. zen-sudo never needs the password and only runs what is on its list.
+
+**Why not NOPASSWD for a few commands in sudoers?** That works for exact commands. It gets hard once arguments matter: `apt-get install` with any package name can bring in a new SSH server or remove other packages. zen-sudo does a dry run first and refuses if the install would touch the base system or remove anything.
+
+**Does it work with agents other than Claude Code?** Yes. It is an ordinary command, so any agent that can run a shell command can use it.
+
+**Does it work on Debian?** It should, since it uses `apt`, `dpkg` and `systemd`, but only Ubuntu 26.10 has been tested. For Alpine Linux and postmarketOS there is a sister script in [s10-linux-server](https://github.com/astytimestwo/s10-linux-server/tree/main/gatekeeper).
 
 ## Limits
 
